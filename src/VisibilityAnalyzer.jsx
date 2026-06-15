@@ -13,6 +13,7 @@ export default function VisibilityAnalyzer() {
   const [reportError, setReportError] = useState(null);
   const [copied, setCopied] = useState(null);
   const [reportStatus, setReportStatus] = useState('');
+  const [provider, setProvider] = useState('gemini'); // 'gemini' | 'anthropic'
   const [apiKey, setApiKey] = useState('');
   const [keyVisible, setKeyVisible] = useState(false);
   const [keyError, setKeyError] = useState(null);
@@ -61,9 +62,85 @@ export default function VisibilityAnalyzer() {
     } catch { return null; }
   };
 
+  const callLLM = async (prompt, maxTokens) => {
+    if (provider === 'gemini') {
+      const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+      let lastErr = null;
+      for (const model of models) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            setStatusMessage(`Calling ${model} (attempt ${attempt + 1}/3)...`);
+            const response = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  contents: [{ parts: [{ text: prompt }] }],
+                  tools: [{ google_search: {} }],
+                  generationConfig: { maxOutputTokens: maxTokens, temperature: 0.4 },
+                }),
+              }
+            );
+            if (response.status === 400) throw new Error('Invalid API key or request. Check your Gemini key.');
+            if (response.status === 403) throw new Error('API key unauthorized. Get a free key at aistudio.google.com/apikey');
+            if (response.status === 503) {
+              const delay = 5000 * (attempt + 1);
+              lastErr = `${model} is overloaded — waiting ${delay / 1000}s before retry...`;
+              setStatusMessage(lastErr);
+              await new Promise((r) => setTimeout(r, delay));
+              continue;
+            }
+            if (response.status === 429) {
+              lastErr = `${model} rate limited — trying next model...`;
+              setStatusMessage(lastErr);
+              await new Promise((r) => setTimeout(r, 2000));
+              break;
+            }
+            if (!response.ok) throw new Error(`Gemini API ${response.status}`);
+            const data = await response.json();
+            const text = (data.candidates || [])
+              .map((c) => (c.content?.parts || []).filter((p) => p.text).map((p) => p.text).join('\n'))
+              .join('\n');
+            if (!text.trim()) throw new Error('Empty response from Gemini');
+            return text;
+          } catch (e) {
+            if (e.message.includes('API key') || e.message.includes('unauthorized')) throw e;
+            lastErr = e.message;
+          }
+        }
+      }
+      throw new Error(lastErr || 'All Gemini models are busy. Wait 30 seconds and try again.');
+    } else {
+      const response = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey.trim(),
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-20250514',
+          max_tokens: maxTokens,
+          messages: [{ role: 'user', content: prompt }],
+          tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }],
+        }),
+      });
+      if (response.status === 401) throw new Error('Invalid API key. Check your Anthropic key and try again.');
+      if (!response.ok) throw new Error(`API ${response.status}`);
+      const data = await response.json();
+      const text = (data.content || [])
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+      return text;
+    }
+  };
+
   const handleAnalyze = async () => {
     if (!apiKey.trim()) {
-      setKeyError('Enter your Anthropic API key above to begin.');
+      setKeyError(`Enter your ${provider === 'gemini' ? 'Gemini' : 'Anthropic'} API key above to begin.`);
       return;
     }
     setKeyError(null);
@@ -83,7 +160,11 @@ export default function VisibilityAnalyzer() {
       'Querying live web index',
       'Evaluating E-E-A-T markers',
       'Mapping topical authority',
-      'Computing citation viability',
+      'Scanning cross-platform entity signals',
+      'Testing RAG pipeline viability',
+      'Analyzing Perplexity L3 re-ranker signals',
+      'Checking content freshness decay',
+      'Computing platform citation scores',
       'Synthesizing visibility score',
     ];
     let i = 0;
@@ -96,74 +177,102 @@ export default function VisibilityAnalyzer() {
     }, 2200);
 
     try {
-      const prompt = `You are a visibility analyst evaluating a website for both traditional Search Engine Optimization (SEO) and Generative Engine Optimization (GEO — readiness to be cited by AI engines like ChatGPT, Perplexity, and Google AI Overviews).
+      const prompt = `You are an expert visibility analyst evaluating a website across traditional SEO AND Generative Engine Optimization (GEO) — the site's readiness to be cited by AI engines.
 
 Target: ${valid}
 
-Use web search to find real information about this website — its content, brand recognition, structure, authority, and whether it appears in AI-generated answers.
+## Research Instructions
+Use web search extensively to find real information about this website:
+1. Search for the site directly — its content, products/services, brand positioning
+2. Search for the site's presence in AI-generated answers (try queries like "best [category]" that should surface this brand)
+3. Search for the brand name on authoritative platforms (GitHub, LinkedIn, Amazon, YouTube) to assess cross-platform entity signals
+4. Search for competitors in the same space to gauge relative authority
 
-Score honestly: well-known authoritative sites (major publications, established brands, .gov/.edu) should score high; obscure or new sites should score lower with constructive recommendations. Ground every score in observable signals.
+## Scoring Framework
+
+### SEO Track — The Ground Floor
+Score these five dimensions using observable signals:
+
+- **Technical Foundation**: Core Web Vitals readiness, mobile-first indexing, crawlability, sitemap/robots.txt, HTTPS, canonical tags, hreflang for international sites
+- **Content & Keyword Authority**: Topical depth, long-tail coverage, search intent alignment, keyword cannibalization avoidance, content freshness cadence
+- **Backlink Profile**: Domain authority proxies, referring domain diversity, editorial vs. manufactured links, presence on curated domain lists (GitHub, LinkedIn, Amazon, Reddit)
+- **On-Page Structure**: Header hierarchy (H1-H3), meta descriptions, title tag optimization, image alt text, internal linking density
+- **User Experience Signals**: Page speed, interstitial/popup avoidance, mobile usability, engagement proxies (bounce indicators, content depth)
+
+### GEO Track — The New Floor (RAG Citation Viability)
+AI engines use Retrieval-Augmented Generation (RAG) with four stages: Retrieve → Understand → Generate → Cite. Score these eight dimensions based on how well content survives each stage:
+
+- **Conclusion-First Architecture**: Does the core answer appear in the first 60-100 words of key sections? AI models capture essence during the "Understanding" phase before investing more tokens. Check if H2/H3 headers are formulated as questions or conclusion statements (semantic anchors for retrieval).
+- **Schema & Structured Data**: Presence and quality of FAQPage (most critical for GEO — defines Q&A pairs as modular extraction units), HowTo, Article, and ProfilePage schema. JSON-LD implementation quality.
+- **E-E-A-T & Author Signals**: Verified author profiles with credentials, professional background, awards/certifications. Content attributed to named experts vs. generic "admin." Data density rule: factual claims formatted as "According to [Organization] [Year]..." for AI verification.
+- **Data Density & Source Attribution**: Specific verifiable details (model numbers, specs, statistics, quantifiable data). Sources cited inline with organization + year. Original research, proprietary data, or surveys that make content uniquely quotable.
+- **Topical Authority Network**: Pillar-cluster deployment (1 pillar : 12-18 cluster articles). Bi-directional internal linking (cluster→pillar + pillar→cluster). Does the site cover its topic comprehensively enough to be designated a "Canonical Source"?
+- **Content Freshness & Time Decay**: Publish dates visible and recent. Content review cadence (Perplexity applies aggressive recency bias — visibility declines 2-3 days without updates). Freshness accounts for ~40% of Perplexity's ranking.
+- **Entity & Cross-Platform Signals**: Brand presence on manually-boosted domains (GitHub, LinkedIn, Amazon, YouTube, Reddit). YouTube metadata sync with site content titles. Perplexity's L3 re-ranker evaluates entity signals — does this brand have a clear, disambiguated entity identity?
+- **AI Citation Frequency**: Actually search AI-relevant queries to test if this site appears in synthesized answers. Check brand mention rate and citation positioning across likely query patterns.
+
+### Platform-Specific Citation Bias
+Different AI engines have divergent citation behaviors. Evaluate readiness for each:
+
+- **ChatGPT / SearchGPT**: Uses Bing Index. Prioritizes authoritative sources with clear header hierarchies and explicit author/date metadata.
+- **Perplexity**: Uses L3 ML Re-ranker. Focuses on high data density and recency. Favors research-heavy content, specific statistical evidence. Topic multipliers: AI/tech/science get 3x boost; entertainment/sports penalized.
+- **Google AI Overviews**: Heavily weights traditional SEO + E-E-A-T. Structured Schema (FAQ/HowTo) critical for concise direct summaries.
+
+## Scoring Rules
+- Score honestly: well-known authoritative sites should score high; obscure or new sites should score lower with constructive recommendations
+- Ground every score in observable signals found via web search
+- Platform scores should reflect actual likelihood of citation on that specific engine
 
 Return ONLY a valid JSON object — no markdown fences, no commentary. Use this exact schema:
 
 {
-  "domain": "string — clean domain extracted from the URL",
-  "site_summary": "string — 1 to 2 sentences describing what this site is and its primary audience",
+  "domain": "string — clean domain",
+  "site_summary": "string — 2-3 sentences: what this site is, primary audience, and market position",
   "seo": {
     "score": <integer 0-100>,
-    "verdict": "string — one short phrase like 'Industry leader' or 'Needs foundation'",
+    "verdict": "string — short phrase like 'Industry leader' or 'Needs foundation'",
     "criteria": [
-      {"name": "Technical Foundation", "score": <0-100>, "note": "max 14 words"},
-      {"name": "Content & Keyword Authority", "score": <0-100>, "note": "max 14 words"},
-      {"name": "Backlink Profile", "score": <0-100>, "note": "max 14 words"},
-      {"name": "On-Page Structure", "score": <0-100>, "note": "max 14 words"},
-      {"name": "User Experience Signals", "score": <0-100>, "note": "max 14 words"}
+      {"name": "Technical Foundation", "score": <0-100>, "note": "max 18 words — cite specific observable signal"},
+      {"name": "Content & Keyword Authority", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Backlink Profile", "score": <0-100>, "note": "max 18 words"},
+      {"name": "On-Page Structure", "score": <0-100>, "note": "max 18 words"},
+      {"name": "User Experience Signals", "score": <0-100>, "note": "max 18 words"}
     ]
   },
   "geo": {
     "score": <integer 0-100>,
-    "verdict": "string — one short phrase like 'Highly citable' or 'Citation-blind'",
+    "verdict": "string — short phrase like 'Highly citable' or 'Citation-blind'",
     "criteria": [
-      {"name": "Conclusion-First Architecture", "score": <0-100>, "note": "max 14 words"},
-      {"name": "Schema & Structured Data", "score": <0-100>, "note": "max 14 words"},
-      {"name": "E-E-A-T & Author Signals", "score": <0-100>, "note": "max 14 words"},
-      {"name": "Information Density", "score": <0-100>, "note": "max 14 words"},
-      {"name": "Topical Authority Network", "score": <0-100>, "note": "max 14 words"},
-      {"name": "AI Citation Frequency", "score": <0-100>, "note": "max 14 words"}
+      {"name": "Conclusion-First Architecture", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Schema & Structured Data", "score": <0-100>, "note": "max 18 words"},
+      {"name": "E-E-A-T & Author Signals", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Data Density & Source Attribution", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Topical Authority Network", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Content Freshness & Time Decay", "score": <0-100>, "note": "max 18 words"},
+      {"name": "Entity & Cross-Platform Signals", "score": <0-100>, "note": "max 18 words"},
+      {"name": "AI Citation Frequency", "score": <0-100>, "note": "max 18 words"}
     ]
   },
-  "strengths": ["max 12 words", "max 12 words", "max 12 words"],
+  "platforms": {
+    "chatgpt": {"score": <0-100>, "note": "max 20 words — specific to ChatGPT/Bing citation logic"},
+    "perplexity": {"score": <0-100>, "note": "max 20 words — specific to Perplexity L3 re-ranker and recency bias"},
+    "google_ai": {"score": <0-100>, "note": "max 20 words — specific to Google AI Overview E-E-A-T weighting"}
+  },
+  "rag_viability": {
+    "retrieval": "max 20 words — will this site be retrieved for relevant queries?",
+    "understanding": "max 20 words — can AI parse meaning with minimal extraction cost?",
+    "generation": "max 20 words — will AI synthesize this into its response?",
+    "citation": "max 20 words — will AI link back to this source?"
+  },
+  "strengths": ["max 15 words", "max 15 words", "max 15 words"],
   "recommendations": [
-    {"priority": "high|medium|low", "category": "SEO|GEO|Both", "title": "max 8 words", "detail": "one specific sentence — actionable, concrete"}
+    {"priority": "high|medium|low", "category": "SEO|GEO|Both", "title": "max 10 words", "detail": "2 specific sentences — actionable with concrete implementation steps", "platforms": ["chatgpt|perplexity|google_ai"]}
   ]
 }
 
-Provide 5 to 7 recommendations, prioritized.`;
+Provide 7 to 10 recommendations, prioritized. Each recommendation must specify which AI platforms it impacts.`;
 
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey.trim(),
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 3000,
-          messages: [{ role: 'user', content: prompt }],
-          tools: [{ type: 'web_search_20250305', name: 'web_search' }],
-        }),
-      });
-
-      if (response.status === 401) throw new Error('Invalid API key. Check your key and try again.');
-      if (!response.ok) throw new Error(`API ${response.status}`);
-      const data = await response.json();
-
-      const fullText = (data.content || [])
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n');
+      const fullText = await callLLM(prompt, 5000);
 
       const cleaned = fullText.replace(/```json/gi, '').replace(/```/g, '').trim();
       const start = cleaned.indexOf('{');
@@ -174,7 +283,7 @@ Provide 5 to 7 recommendations, prioritized.`;
       setActiveView('seo');
     } catch (err) {
       console.error('Analyze error:', err);
-      setError(err.message.includes('API key') ? err.message : 'Analysis failed — the API may be busy. Try again in a moment.');
+      setError(err.message.includes('key') || err.message.includes('Key') || err.message.includes('unauthorized') ? err.message : 'Analysis failed — the API may be busy. Try again in a moment.');
     } finally {
       clearInterval(interval);
       setLoading(false);
@@ -228,58 +337,62 @@ Required sections, in this order:
 # SEO + GEO Implementation Report — ${result.domain}
 
 ## Executive Summary
-3 to 5 sentences capturing current state, gap to target, and the highest-leverage move.
+3 to 5 sentences capturing current state, gap to target, and the highest-leverage move. Reference the RAG viability assessment and which AI platforms represent the biggest opportunity.
 
 ## Score Snapshot
-A Markdown table with columns: Track | Score | Verdict. Two rows (SEO, GEO).
+A Markdown table with columns: Track | Score | Verdict. Rows for SEO, GEO, and each AI platform (ChatGPT, Perplexity, Google AI Overviews).
+
+## RAG Pipeline Viability
+For each RAG stage (Retrieval → Understanding → Generation → Citation), describe the current state and specific gaps. This section explains WHY the site is or isn't being cited.
 
 ## Prioritized Action Plan
 Group by priority (### High Priority, ### Medium Priority, ### Low Priority). For each item include:
 - **What**: one sentence
-- **Why**: business or AI-citation impact
+- **Why**: business or AI-citation impact, referencing specific platform behaviors
 - **How**: 2 to 4 implementation steps
+- **Platforms Impacted**: which AI engines this primarily affects (ChatGPT, Perplexity, Google AI)
 - **Code/Markup**: a fenced code block when applicable (JSON-LD, HTML, or shell)
 
 ## Schema Markup Templates
-Three fenced \`\`\`json blocks tailored to this site: FAQPage, HowTo, ProfilePage. Use realistic field values inferred from the site's content area.
+Four fenced \`\`\`json blocks tailored to this site: FAQPage, HowTo, ProfilePage, and Article. Use realistic field values inferred from the site's content area. Include instructions for stacking multiple schemas on a single page (JSON-LD triple stacking).
 
 ## Conclusion-First Content Template
-One fenced \`\`\`markdown block showing the AutoGEO standard: H2 as a question, answer in first 60-100 words, supporting sections after.
+One fenced \`\`\`markdown block showing the AutoGEO standard: H2 as a question, direct answer in first 60-100 words, supporting analysis after. Include a second template showing the "Data Density" pattern: factual claims with "According to [Organization] [Year]..." attribution.
+
+## Content Freshness & Time Decay Strategy
+Specific content review calendar: which content types need 7-day refresh cycles (for Perplexity), which need monthly updates, and which are evergreen. Include a cadence table.
+
+## Entity & Cross-Platform Optimization
+Concrete steps to strengthen brand entity signals across manually-boosted domains (GitHub, LinkedIn, Amazon, YouTube, Reddit). Include YouTube metadata sync strategy — matching site content titles with YouTube video metadata for cross-platform ranking boost.
 
 ## Internal Linking Strategy
-Pillar-cluster ratio (1 pillar : 12-18 clusters), bi-directional linking pattern, and 3 to 5 example pillar topics specific to this domain.
+Pillar-cluster ratio (1 pillar : 12-18 clusters), bi-directional linking pattern, and 3 to 5 example pillar topics specific to this domain. Include a visual cluster map in markdown table format.
 
-## Monitoring Metrics
-Bullet list covering Word Score, Pos Score, Overall Score, plus practical KPIs (AI citation rate, brand mentions in Perplexity/ChatGPT, schema validation pass rate, time-decay refresh cadence).
+## Platform-Specific Optimization
+Dedicated subsections for each AI engine:
+### ChatGPT / SearchGPT Optimization
+Header hierarchy and author/date metadata requirements specific to Bing indexing.
+### Perplexity Optimization
+L3 re-ranker entity signals, data density requirements, topic multiplier alignment, and the 2-3 day freshness window.
+### Google AI Overview Optimization
+E-E-A-T weight distribution, FAQ/HowTo schema requirements, and concise summary formatting.
+
+## Monitoring Metrics & KPIs
+Two tiers:
+- **Tier 1 (Leading)**: Mention Rate (brand name in AI responses), Citation Rate (clickable links), Position Score (ordinal position in AI responses — positions 1-2 get 3x traffic vs positions 4-5)
+- **Tier 2 (Strategic)**: Source Coverage, Sentiment Score, Share of Voice, ROI formula: (AI-attributed traffic × conversion rate × LTV) / GEO investment
 
 ## Claude Code Execution Plan
-A numbered list of 5 to 7 concrete prompts/commands. Each numbered item starts with a short heading, then a fenced \`\`\`bash block containing the actual \`claude "..."\` invocation or \`git\` command. Cover: branch creation, schema implementation, meta tag updates, author profile creation, internal linking, commit, and push.
+A numbered list of 7 to 10 concrete prompts/commands. Each numbered item starts with a short heading, then a fenced \`\`\`bash block containing the actual \`claude "..."\` invocation or \`git\` command. Cover: branch creation, schema implementation (with triple stacking), meta tag updates, author profile creation, FAQ page generation, internal linking, content freshness timestamps, YouTube metadata alignment, commit, and push.
 
 ## File Manifest
-Bullet list of files Claude Code should create or modify (e.g., \`/components/SchemaFAQ.tsx\`, \`/pages/about/team/[author].tsx\`, \`/lib/schema.ts\`). Tailor to a typical Next.js or static-site setup unless the analysis suggests otherwise.
+Bullet list of files Claude Code should create or modify (e.g., \`/components/SchemaFAQ.tsx\`, \`/pages/about/team/[author].tsx\`, \`/lib/schema.ts\`). Tailor to a typical Next.js or static-site setup unless the analysis suggests otherwise. Include files for the content freshness system and author profile architecture.
 
 ---
 
 Output ONLY the Markdown body. No preamble. No outer code fence. Start directly with \`# SEO + GEO Implementation Report\`.`;
 
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey.trim(),
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 6000,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-      });
-
-      if (!response.ok) throw new Error(`API ${response.status}`);
-      const data = await response.json();
-      const text = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+      const text = await callLLM(prompt, 8000);
       let cleaned = text.trim();
       if (cleaned.startsWith('```')) {
         cleaned = cleaned.replace(/^```(?:markdown|md)?\n?/, '').replace(/\n?```\s*$/, '');
@@ -407,6 +520,9 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
     );
   };
 
+  const platformIcons = { chatgpt: '⬡', perplexity: '◎', google_ai: '△' };
+  const platformLabels = { chatgpt: 'ChatGPT', perplexity: 'Perplexity', google_ai: 'Google AI' };
+
   const RecCard = ({ rec, idx }) => {
     const pColor = rec.priority === 'high' ? colors.danger : rec.priority === 'medium' ? colors.warm : colors.accent;
     return (
@@ -419,7 +535,7 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
           animation: `fadeInUp 0.5s ease-out ${idx * 0.08}s both`,
         }}
       >
-        <div className="flex items-center gap-2.5 mb-3">
+        <div className="flex items-center gap-2.5 mb-3 flex-wrap">
           <span style={{
             fontFamily: '"JetBrains Mono", monospace',
             fontSize: 9,
@@ -441,6 +557,22 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
           }}>
             · {rec.category}
           </span>
+          {rec.platforms?.length > 0 && (
+            <div className="flex items-center gap-1.5 ml-auto">
+              {rec.platforms.map((p) => (
+                <span key={p} title={platformLabels[p] || p} style={{
+                  fontFamily: '"JetBrains Mono", monospace',
+                  fontSize: 9,
+                  color: colors.textDim,
+                  padding: '2px 6px',
+                  border: `1px solid ${colors.border}`,
+                  letterSpacing: '0.1em',
+                }}>
+                  {platformIcons[p] || '●'} {(platformLabels[p] || p).toUpperCase()}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <div style={{ fontFamily: '"Instrument Serif", serif', fontSize: 22, color: colors.text, marginBottom: 8, lineHeight: 1.2 }}>
           {rec.title}
@@ -448,6 +580,45 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
         <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 13.5, color: colors.textSoft, lineHeight: 1.55 }}>
           {rec.detail}
         </div>
+      </div>
+    );
+  };
+
+  const PlatformBar = ({ name, icon, score, note, idx }) => {
+    const pct = Math.max(0, Math.min(100, score || 0));
+    const c = scoreColor(pct);
+    return (
+      <div style={{ padding: '20px 24px', backgroundColor: colors.bg, animation: `fadeInUp 0.5s ease-out ${idx * 0.08}s both` }}>
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-3">
+            <span style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, color: colors.accent, letterSpacing: '0.18em', fontWeight: 700 }}>{icon}</span>
+            <span style={{ fontFamily: 'Geist, sans-serif', fontSize: 15, color: colors.text, fontWeight: 500 }}>{name}</span>
+          </div>
+          <div className="flex items-baseline gap-1.5">
+            <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 22, color: c, fontWeight: 600 }}>{pct}</div>
+            <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, color: colors.textDim }}>/100</div>
+          </div>
+        </div>
+        <div className="w-full h-px relative overflow-hidden mb-3" style={{ backgroundColor: colors.border }}>
+          <div className="h-full" style={{ width: `${pct}%`, backgroundColor: c, transition: 'width 1.4s cubic-bezier(0.16, 1, 0.3, 1)', boxShadow: `0 0 6px ${c}80` }} />
+        </div>
+        <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 13, color: colors.textMuted, lineHeight: 1.5 }}>{note}</div>
+      </div>
+    );
+  };
+
+  const RagStage = ({ stage, label, description, idx }) => {
+    const stageColors = { retrieval: '#c5e645', understanding: '#e8c554', generation: '#e88c54', citation: '#e85a45' };
+    const c = stageColors[stage] || colors.textMuted;
+    return (
+      <div style={{ padding: 20, backgroundColor: colors.bg, animation: `fadeInUp 0.5s ease-out ${idx * 0.1}s both` }}>
+        <div className="flex items-center gap-3 mb-3">
+          <div style={{ width: 8, height: 8, backgroundColor: c, flexShrink: 0 }} />
+          <span style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.22em', color: c, fontWeight: 700 }}>
+            {label.toUpperCase()}
+          </span>
+        </div>
+        <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 13.5, color: colors.textSoft, lineHeight: 1.55 }}>{description}</div>
       </div>
     );
   };
@@ -495,7 +666,7 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
         <div className="flex items-center gap-6">
           <div className="hidden md:flex items-center gap-6" style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.18em', color: colors.textMuted }}>
             <span>SEO · GEO · E-E-A-T</span>
-            {apiKey.trim() && <span style={{ color: colors.accent }}>● LIVE</span>}
+            {apiKey.trim() && <span style={{ color: colors.accent }}>● {provider === 'gemini' ? 'GEMINI' : 'CLAUDE'} LIVE</span>}
           </div>
           <button
             onClick={() => setKeyVisible(!keyVisible)}
@@ -523,23 +694,60 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
       {keyVisible && (
         <div style={{ borderBottom: `1px solid ${colors.border}`, backgroundColor: colors.surface, position: 'relative', zIndex: 2 }}>
           <div className="px-6 md:px-10 py-5 max-w-6xl mx-auto">
+            {/* Provider Toggle */}
+            <div className="flex items-center gap-3 mb-4">
+              <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.22em', color: colors.textMuted }}>
+                PROVIDER
+              </div>
+              <div className="flex items-center gap-px" style={{ border: `1px solid ${colors.borderBright}` }}>
+                {[
+                  { key: 'gemini', label: 'GEMINI · FREE', accent: true },
+                  { key: 'anthropic', label: 'ANTHROPIC · PAID' },
+                ].map((p) => (
+                  <button
+                    key={p.key}
+                    onClick={() => { setProvider(p.key); setApiKey(''); setKeyError(null); }}
+                    style={{
+                      background: provider === p.key ? colors.accent : colors.bg,
+                      color: provider === p.key ? colors.bg : colors.textMuted,
+                      border: 'none',
+                      padding: '8px 16px',
+                      fontFamily: '"JetBrains Mono", monospace',
+                      fontSize: 10,
+                      letterSpacing: '0.15em',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      transition: 'all 0.2s',
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {provider === 'gemini' && (
+                <span style={{ fontFamily: 'Geist, sans-serif', fontSize: 11, color: colors.accent, fontWeight: 500 }}>
+                  Free tier — no credit card required
+                </span>
+              )}
+            </div>
+
             <div className="flex items-center gap-3 mb-3">
               <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.22em', color: colors.textMuted }}>
-                ANTHROPIC API KEY
+                {provider === 'gemini' ? 'GEMINI API KEY' : 'ANTHROPIC API KEY'}
               </div>
               <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 12, color: colors.textDim }}>
-                — stored in memory only, never sent to any server except api.anthropic.com
+                — stored in memory only, never sent to any server except {provider === 'gemini' ? 'generativelanguage.googleapis.com' : 'api.anthropic.com'}
               </div>
             </div>
             <div className="flex items-stretch" style={{ border: `1px solid ${colors.borderBright}`, backgroundColor: colors.bg, maxWidth: 600 }}>
               <div style={{ padding: '0 14px', display: 'flex', alignItems: 'center', borderRight: `1px solid ${colors.border}`, fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.15em', color: colors.textMuted }}>
-                sk-
+                {provider === 'gemini' ? 'AI' : 'sk-'}
               </div>
               <input
                 type="password"
                 value={apiKey}
                 onChange={(e) => { setApiKey(e.target.value); setKeyError(null); }}
-                placeholder="ant-api03-..."
+                placeholder={provider === 'gemini' ? 'paste your Gemini API key...' : 'ant-api03-...'}
                 autoComplete="off"
                 spellCheck="false"
                 style={{
@@ -572,11 +780,23 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
               )}
             </div>
             <div style={{ marginTop: 10, fontFamily: 'Geist, sans-serif', fontSize: 12, color: colors.textDim, lineHeight: 1.5 }}>
-              Get your key at{' '}
-              <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer" style={{ color: colors.accent, textDecoration: 'none' }}>
-                console.anthropic.com/settings/keys
-              </a>
-              . Requires a plan with web search access.
+              {provider === 'gemini' ? (
+                <>
+                  Get your free key at{' '}
+                  <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" style={{ color: colors.accent, textDecoration: 'none' }}>
+                    aistudio.google.com/apikey
+                  </a>
+                  . Free tier — 1,500 requests/day with Google Search grounding. No credit card needed.
+                </>
+              ) : (
+                <>
+                  Get your key at{' '}
+                  <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer" style={{ color: colors.accent, textDecoration: 'none' }}>
+                    console.anthropic.com/settings/keys
+                  </a>
+                  . Requires a plan with web search access.
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -614,8 +834,8 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
               marginBottom: 56,
             }}
           >
-            Score any website's traditional <strong style={{ color: colors.text, fontWeight: 500 }}>SEO</strong> performance and its{' '}
-            <strong style={{ color: colors.text, fontWeight: 500 }}>GEO</strong> readiness — whether it survives the retrieval, understanding, and citation logic of generative engines like ChatGPT, Perplexity, and Google AI Overviews.
+            Score any website's traditional <strong style={{ color: colors.text, fontWeight: 500 }}>SEO</strong> foundation and its{' '}
+            <strong style={{ color: colors.text, fontWeight: 500 }}>GEO</strong> citation readiness — from RAG pipeline viability to platform-specific scoring across ChatGPT, Perplexity, and Google AI Overviews. Evaluates E-E-A-T signals, content freshness decay, entity optimization, and cross-platform citation logic.
           </p>
 
           {/* INPUT */}
@@ -696,7 +916,7 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
               <div style={{ marginTop: 28, padding: 24, border: `1px solid ${colors.border}`, backgroundColor: colors.surface }}>
                 <div className="scan-line mb-5" />
                 <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11, letterSpacing: '0.18em', color: colors.textMuted, marginBottom: 18 }}>
-                  PROCESS · {String(statusIndex + 1).padStart(2, '0')}/07
+                  PROCESS · {String(statusIndex + 1).padStart(2, '0')}/11
                 </div>
                 <div style={{ fontFamily: '"Instrument Serif", serif', fontStyle: 'italic', fontSize: 28, color: colors.text }}>
                   {statusMessage}
@@ -705,7 +925,7 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
                 <div style={{ marginTop: 18, height: 2, backgroundColor: colors.border, position: 'relative', overflow: 'hidden' }}>
                   <div
                     style={{
-                      width: `${((statusIndex + 1) / 7) * 100}%`,
+                      width: `${((statusIndex + 1) / 11) * 100}%`,
                       height: '100%',
                       backgroundColor: colors.accent,
                       transition: 'width 1s ease-out',
@@ -739,7 +959,29 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
                   The <em>new floor</em>.
                 </div>
                 <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 14, color: colors.textSoft, lineHeight: 1.6 }}>
-                  Conclusion-first architecture, schema density, E-E-A-T signals, information density, topical authority, observed AI citation frequency. The six vectors that decide whether you're synthesized or skipped.
+                  Conclusion-first architecture, schema density, E-E-A-T signals, data density, topical authority, content freshness, entity signals, and AI citation frequency. Eight vectors across the RAG pipeline.
+                </div>
+              </div>
+              <div style={{ backgroundColor: colors.bg, padding: 32 }}>
+                <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11, letterSpacing: '0.22em', color: colors.warm, marginBottom: 18 }}>
+                  /03 — AI PLATFORMS
+                </div>
+                <div style={{ fontFamily: '"Instrument Serif", serif', fontSize: 32, color: colors.text, marginBottom: 14, lineHeight: 1.15 }}>
+                  Three <em>engines</em>.
+                </div>
+                <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 14, color: colors.textSoft, lineHeight: 1.6 }}>
+                  Platform-specific citation scores for ChatGPT (Bing index), Perplexity (L3 re-ranker + 40% freshness weight), and Google AI Overviews (E-E-A-T + structured schema).
+                </div>
+              </div>
+              <div style={{ backgroundColor: colors.bg, padding: 32 }}>
+                <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11, letterSpacing: '0.22em', color: colors.textMuted, marginBottom: 18 }}>
+                  /04 — RAG PIPELINE
+                </div>
+                <div style={{ fontFamily: '"Instrument Serif", serif', fontSize: 32, color: colors.text, marginBottom: 14, lineHeight: 1.15 }}>
+                  Four <em>stages</em>.
+                </div>
+                <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 14, color: colors.textSoft, lineHeight: 1.6 }}>
+                  Retrieve → Understand → Generate → Cite. Each stage is a filter your content must survive. We evaluate viability at every step of the AI processing cycle.
                 </div>
               </div>
             </div>
@@ -808,35 +1050,79 @@ Output ONLY the Markdown body. No preamble. No outer code fence. Start directly 
           </div>
 
           {/* TABS */}
-          <div className="flex items-center gap-px mb-1" style={{ backgroundColor: colors.border, border: `1px solid ${colors.border}`, width: 'fit-content' }}>
-            {['seo', 'geo'].map((v) => (
+          <div className="flex items-center gap-px mb-1 overflow-x-auto no-scrollbar" style={{ backgroundColor: colors.border, border: `1px solid ${colors.border}`, width: 'fit-content' }}>
+            {[
+              { key: 'seo', label: 'SEO BREAKDOWN' },
+              { key: 'geo', label: 'GEO BREAKDOWN' },
+              { key: 'platforms', label: 'AI PLATFORMS' },
+              { key: 'rag', label: 'RAG VIABILITY' },
+            ].map((v) => (
               <button
-                key={v}
-                onClick={() => setActiveView(v)}
+                key={v.key}
+                onClick={() => setActiveView(v.key)}
                 style={{
-                  background: activeView === v ? colors.accent : colors.bg,
-                  color: activeView === v ? colors.bg : colors.textSoft,
+                  background: activeView === v.key ? colors.accent : colors.bg,
+                  color: activeView === v.key ? colors.bg : colors.textSoft,
                   border: 'none',
-                  padding: '12px 24px',
+                  padding: '12px 20px',
                   fontFamily: '"JetBrains Mono", monospace',
-                  fontSize: 11,
-                  letterSpacing: '0.22em',
+                  fontSize: 10,
+                  letterSpacing: '0.18em',
                   fontWeight: 600,
                   cursor: 'pointer',
                   transition: 'all 0.2s',
+                  whiteSpace: 'nowrap',
                 }}
               >
-                {v.toUpperCase()} BREAKDOWN
+                {v.label}
               </button>
             ))}
           </div>
 
-          {/* CRITERIA */}
-          <div style={{ borderLeft: `1px solid ${colors.border}`, borderRight: `1px solid ${colors.border}`, borderBottom: `1px solid ${colors.border}`, paddingLeft: 24, paddingRight: 24, marginBottom: 64, backgroundColor: colors.bg }}>
-            {(activeView === 'seo' ? result.seo?.criteria : result.geo?.criteria)?.map((c, i) => (
-              <Criterion key={`${activeView}-${i}`} {...c} idx={i} />
-            ))}
-          </div>
+          {/* CRITERIA — SEO & GEO */}
+          {(activeView === 'seo' || activeView === 'geo') && (
+            <div style={{ borderLeft: `1px solid ${colors.border}`, borderRight: `1px solid ${colors.border}`, borderBottom: `1px solid ${colors.border}`, paddingLeft: 24, paddingRight: 24, marginBottom: 64, backgroundColor: colors.bg }}>
+              {(activeView === 'seo' ? result.seo?.criteria : result.geo?.criteria)?.map((c, i) => (
+                <Criterion key={`${activeView}-${i}`} {...c} idx={i} />
+              ))}
+            </div>
+          )}
+
+          {/* PLATFORM-SPECIFIC SCORES */}
+          {activeView === 'platforms' && result.platforms && (
+            <div style={{ borderLeft: `1px solid ${colors.border}`, borderRight: `1px solid ${colors.border}`, borderBottom: `1px solid ${colors.border}`, marginBottom: 64 }}>
+              <div className="grid grid-cols-1 gap-px" style={{ backgroundColor: colors.border }}>
+                <PlatformBar name="ChatGPT / SearchGPT" icon="⬡" score={result.platforms.chatgpt?.score} note={result.platforms.chatgpt?.note} idx={0} />
+                <PlatformBar name="Perplexity" icon="◎" score={result.platforms.perplexity?.score} note={result.platforms.perplexity?.note} idx={1} />
+                <PlatformBar name="Google AI Overviews" icon="△" score={result.platforms.google_ai?.score} note={result.platforms.google_ai?.note} idx={2} />
+              </div>
+              <div style={{ padding: '16px 24px', backgroundColor: colors.surface, borderTop: `1px solid ${colors.border}` }}>
+                <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.18em', color: colors.textDim, lineHeight: 1.6 }}>
+                  NOTE · ChatGPT uses Bing index + header hierarchies · Perplexity uses L3 ML re-ranker with 40% freshness weight · Google AI weights E-E-A-T + structured schema
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* RAG VIABILITY */}
+          {activeView === 'rag' && result.rag_viability && (
+            <div style={{ borderLeft: `1px solid ${colors.border}`, borderRight: `1px solid ${colors.border}`, borderBottom: `1px solid ${colors.border}`, marginBottom: 64 }}>
+              <div style={{ padding: '20px 24px', backgroundColor: colors.surface, borderBottom: `1px solid ${colors.border}` }}>
+                <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.22em', color: colors.textMuted, marginBottom: 8 }}>
+                  RAG PIPELINE · RETRIEVE → UNDERSTAND → GENERATE → CITE
+                </div>
+                <div style={{ fontFamily: 'Geist, sans-serif', fontSize: 13, color: colors.textSoft, lineHeight: 1.55 }}>
+                  AI engines process content through four stages. Each stage is a filter — content must survive all four to earn a citation.
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-px" style={{ backgroundColor: colors.border }}>
+                <RagStage stage="retrieval" label="01 · Retrieval" description={result.rag_viability.retrieval} idx={0} />
+                <RagStage stage="understanding" label="02 · Understanding" description={result.rag_viability.understanding} idx={1} />
+                <RagStage stage="generation" label="03 · Generation" description={result.rag_viability.generation} idx={2} />
+                <RagStage stage="citation" label="04 · Citation" description={result.rag_viability.citation} idx={3} />
+              </div>
+            </div>
+          )}
 
           {/* STRENGTHS */}
           {result.strengths?.length > 0 && (
@@ -1158,7 +1444,7 @@ Stop after each major step and summarize what you did.`,
               ⌗ METHODOLOGY
             </div>
             <p style={{ fontFamily: 'Geist, sans-serif', fontSize: 13, color: colors.textMuted, lineHeight: 1.6, maxWidth: 720 }}>
-              Scores are produced by an AI analyst with live web search across the eleven dimensions defined in the AutoGEO + E-E-A-T framework. Use this report as directional intelligence, not a substitute for log-level technical audits or month-over-month citation tracking. Re-run quarterly to monitor time decay.
+              Scores are produced by an AI analyst with live web search across thirteen dimensions: five SEO vectors, eight GEO vectors, three platform-specific citation scores, and a four-stage RAG pipeline viability assessment — grounded in the AutoGEO + E-E-A-T framework, Perplexity L3 re-ranker research, and cross-platform citation behavior analysis. Use this report as directional intelligence. Re-run monthly to monitor time decay — Perplexity visibility degrades within 2-3 days without content updates.
             </p>
           </div>
         </section>
@@ -1171,7 +1457,7 @@ Stop after each major step and summarize what you did.`,
       >
         <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-4">
           <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.18em', color: colors.textDim }}>
-            VISIBILITY/INDEX · v1.0 · POWERED BY CLAUDE + LIVE WEB
+            VISIBILITY/INDEX · v2.0 · POWERED BY CLAUDE + LIVE WEB · RAG + L3 + E-E-A-T
           </div>
           <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10, letterSpacing: '0.18em', color: colors.textDim }}>
             INFLUENCE LOGIC · 2026
